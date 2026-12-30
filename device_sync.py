@@ -30,6 +30,9 @@ WINDOW_TIMEOUT = 45
 START_TIMEOUT = 60
 PAGE_TIMEOUT = 15
 ERRORS_WAIT = 8
+IDLE_FOR = 3
+ATTEMPTS = 2
+QUESTION = "Apple Devices is asking a question. Please answer it there."
 SYNC_TIMEOUT = 60 * 60
 
 
@@ -37,8 +40,15 @@ class SyncError(Exception):
     pass
 
 
+_last: dict = {}
+
+
 def emit(**data) -> None:
-    print(json.dumps(data), flush=True)
+    """Print a message, skipping repeats of the previous one."""
+    global _last
+    if data != _last:
+        _last = data
+        print(json.dumps(data), flush=True)
 
 
 def find_window() -> int | None:
@@ -83,16 +93,22 @@ def primary_buttons(win) -> dict:
     return found
 
 
-def take_errors(win, buttons: dict) -> list[str]:
+def take_errors(win) -> list[str]:
     """Read and close the Errors dialog. Any other dialog is left for the user."""
     messages = [
         t.element_info.name
         for t in win.descendants(control_type="Text")
         if t.element_info.automation_id == "ErrorReportMessage" and t.element_info.name
     ]
-    if messages and "OK" in buttons:
-        buttons["OK"].invoke()
-        time.sleep(1)
+    # The OK button can appear slightly after the message.
+    close_by = time.time() + 5
+    while messages and time.time() < close_by:
+        ok = primary_buttons(win).get("OK")
+        if ok:
+            ok.invoke()
+            time.sleep(1)
+            break
+        time.sleep(0.3)
     return messages
 
 
@@ -121,69 +137,83 @@ def reopen_on_device(win):
     return open_window()
 
 
-def sync() -> list[str]:
-    """Start a sync, wait for it to finish, and return the errors it reported."""
-    win = open_window()
-    emit(progress="Waiting for the iPhone in Apple Devices")
-
-    # Press Sync once it is available.
+def press_sync(win):
+    """Press Sync once Apple Devices is idle. Returns the window, which may be reopened."""
     deadline = time.time() + START_TIMEOUT
     reopen_at = time.time() + PAGE_TIMEOUT
-    while True:
+    idle_since = None
+    while time.time() < deadline:
         buttons = primary_buttons(win)
-        if "Stop Sync" in buttons:  # one is already running; let it finish
-            emit(progress="Waiting for a sync that is already running")
+        btn = buttons.get("Sync") or buttons.get("Apply")
+        if "Stop Sync" in buttons:
+            # Apple Devices also starts syncs by itself. Let this one finish.
+            idle_since = None
             deadline = time.time() + START_TIMEOUT
-        elif "OK" in buttons and take_errors(win, buttons):  # left over from earlier
-            pass
+            emit(progress="Waiting for a sync that is already running")
         elif set(buttons) - {"Sync", "Apply"}:
-            emit(progress="Apple Devices is asking a question. Please answer it there.")
-        else:
-            btn = buttons.get("Sync") or buttons.get("Apply")
-            if btn is None:
-                # Still loading, or showing another page such as Settings.
-                if reopen_at and time.time() > reopen_at:
-                    win = reopen_on_device(win)
-                    reopen_at = None
-            elif btn.is_enabled():
+            idle_since = None
+            if not take_errors(win):  # an Errors dialog left over from earlier
+                emit(progress=QUESTION)
+        elif btn is None:
+            # Still loading, or showing another page such as Settings.
+            idle_since = None
+            if reopen_at and time.time() > reopen_at:
+                win = reopen_on_device(win)
+                reopen_at = None
+        elif btn.is_enabled():
+            # Sync and Stop Sync are the same button, so pressing it just as
+            # another sync starts would cancel that one. Wait until it settles.
+            idle_since = idle_since or time.time()
+            if time.time() - idle_since >= IDLE_FOR and btn.window_text() in ("Sync", "Apply"):
                 btn.invoke()
-                break
-        if time.time() > deadline:
-            raise SyncError("The Sync button did not become available. Check that the iPhone is unlocked and trusted.")
-        time.sleep(1)
+                return win
+        time.sleep(0.5)
+    raise SyncError("The Sync button did not become available. Check that the iPhone is unlocked and trusted.")
 
-    # Sync turns into Stop Sync while running, then back again.
-    emit(progress="Sync started")
-    began, last = False, ""
+
+def wait_for_sync(win) -> bool:
+    """Wait for the sync to end. Returns False if it was cancelled."""
+    began = cancelled = False
     start_deadline, deadline = time.time() + START_TIMEOUT, time.time() + SYNC_TIMEOUT
     while time.time() < deadline:
         time.sleep(0.4)
+        text = status_text(win)
         buttons = primary_buttons(win)
+        if text:
+            emit(progress=text)
+            cancelled = cancelled or "cancel" in text.lower()
+        # Sync turns into Stop Sync while running, then back again.
         if "Stop Sync" in buttons:
             began = True
-            text = status_text(win)
-            if text and text != last:
-                last = text
-                emit(progress=text)
-        elif began and buttons:
-            # The Errors dialog can appear a few seconds after the sync ends.
-            errors_until = time.time() + ERRORS_WAIT
-            while time.time() < errors_until:
-                errors = take_errors(win, primary_buttons(win))
-                if errors:
-                    return errors
-                time.sleep(0.5)
-            return []
+        elif began and buttons and not text:
+            return not cancelled
         elif not began:
             if set(buttons) - {"Sync", "Apply"}:
-                text = "Apple Devices is asking a question. Please answer it there."
-                if text != last:
-                    last = text
-                    emit(progress=text)
+                emit(progress=QUESTION)
                 start_deadline = time.time() + START_TIMEOUT
             elif time.time() > start_deadline:
                 raise SyncError("Sync was pressed, but Apple Devices did not start syncing.")
     raise SyncError("The sync did not finish within an hour.")
+
+
+def sync() -> list[str]:
+    """Start a sync, wait for it to finish, and return the errors it reported."""
+    win = open_window()
+    emit(progress="Waiting for the iPhone in Apple Devices")
+    for _ in range(ATTEMPTS):
+        win = press_sync(win)
+        emit(progress="Sync started")
+        if wait_for_sync(win):
+            # The Errors dialog can appear a few seconds after the sync ends.
+            errors_until = time.time() + ERRORS_WAIT
+            while time.time() < errors_until:
+                errors = take_errors(win)
+                if errors:
+                    return errors
+                time.sleep(0.5)
+            return []
+        emit(progress="The sync was cancelled. Trying again")
+    raise SyncError("The sync was cancelled before it finished.")
 
 
 def main() -> None:
