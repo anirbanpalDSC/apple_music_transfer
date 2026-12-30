@@ -31,7 +31,7 @@ except ImportError:  # handled in the UI
     psutil = None
 
 IS_WINDOWS = sys.platform == "win32"
-DEFAULT_SOURCE = r"C:\Users\anirb\Desktop\temp"
+DEFAULT_SOURCE = str(Path.home() / "Downloads")
 
 # Apple Music for Windows imports these. FLAC, OGG, OPUS and WMA are not imported.
 SUPPORTED = {".mp3", ".m4a", ".aac", ".wav", ".aif", ".aiff", ".alac", ".m4b"}
