@@ -28,6 +28,8 @@ from pathlib import Path
 
 import streamlit as st
 
+import library
+
 try:
     import psutil
 except ImportError:  # handled in the UI
@@ -155,18 +157,18 @@ def find_auto_add_folder() -> Path | None:
     return None
 
 
-def sync_iphone(on_progress) -> dict:
-    """Sync through Apple Devices and wait for it. Returns ok, message and errors."""
+def run_device_sync(on_progress, *args: str) -> dict:
+    """Run device_sync.py and wait for it. Returns ok, message and errors."""
     if not IS_WINDOWS:
         return {"ok": False, "message": "Sync only runs on Windows.", "errors": []}
     proc = subprocess.Popen(
-        [sys.executable, str(Path(__file__).with_name("device_sync.py"))],
+        [sys.executable, str(Path(__file__).with_name("device_sync.py")), *args],
         stdout=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    result = {"ok": False, "message": "The sync step stopped unexpectedly.", "errors": []}
+    result = {"ok": False, "message": "This step stopped unexpectedly.", "errors": []}
     for line in proc.stdout:
         try:
             data = json.loads(line)
@@ -207,12 +209,22 @@ def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def in_library(files: list[Path], auto_add: Path) -> set[Path]:
-    """Return the files that have a byte-identical copy in the Apple Music library."""
+def media_files(auto_add: Path) -> set[Path]:
+    """Audio files in Apple Music's media folder, whether or not the library lists them."""
+    return {
+        p for p in auto_add.parent.rglob("*")
+        if auto_add not in p.parents and p.suffix.lower() in SUPPORTED and p.is_file()
+    }
+
+
+def matching(files: list[Path], candidates: set[Path]) -> set[Path]:
+    """Return the files that are byte-identical to one of the candidates."""
     by_size: dict[int, list[Path]] = {}
-    for p in auto_add.parent.rglob("*"):
-        if auto_add not in p.parents and p.suffix.lower() in SUPPORTED and p.is_file():
+    for p in candidates:
+        try:
             by_size.setdefault(p.stat().st_size, []).append(p)
+        except OSError:
+            continue  # listed in the library, but the file is gone
     found = set()
     for src in files:
         try:
@@ -226,18 +238,32 @@ def in_library(files: list[Path], auto_add: Path) -> set[Path]:
     return found
 
 
-def wait_for_import(files: list[Path], auto_add: Path) -> set[Path]:
-    """Wait for Apple Music to import the files. Returns the ones it imported."""
-    deadline = time.time() + min(30 + 5 * len(files), 300)
+def in_library(files: list[Path], auto_add: Path) -> set[Path]:
+    """Return the files Apple Music lists. A file merely on disk doesn't count."""
+    return matching(files, library.listed_files(auto_add) or set())
+
+
+def wait_for_import(
+    files: list[Path], auto_add: Path, targets: dict[Path, Path], before: set[Path], timeout: float
+) -> set[Path]:
+    """Wait for Apple Music to import the files. Returns the ones it imported.
+
+    A file counts if the library lists it, or if Apple Music took it out of the
+    import folder and a new identical copy appeared in the media folder.
+    """
+    deadline = time.time() + timeout
     while True:
-        done = in_library(files, auto_add)
+        waiting = {p.name for p in auto_add.rglob("*")}
+        taken = [src for src, target in targets.items() if target.name not in waiting]
+        done = in_library(files, auto_add) | matching(taken, media_files(auto_add) - before)
         if len(done) == len(files) or time.time() > deadline:
             return done
         time.sleep(2)
 
 
-def copy_files(files: list[Path], dest: Path) -> list[dict]:
-    rows = []
+def copy_files(files: list[Path], dest: Path) -> tuple[list[dict], dict[Path, Path]]:
+    """Copy files into the import folder. Returns table rows and where each file went."""
+    rows, targets = [], {}
     present = in_library(files, dest)
     for src in files:
         target = dest / src.name
@@ -246,15 +272,17 @@ def copy_files(files: list[Path], dest: Path) -> list[dict]:
                 rows.append({"file": src.name, "result": "already in library"})
                 continue
             if target.exists() and target.stat().st_size == src.stat().st_size:
+                targets[src] = target
                 rows.append({"file": src.name, "result": "skipped (already waiting to import)"})
                 continue
             if target.exists():
                 target = dest / f"{src.stem}_{int(time.time())}{src.suffix}"
             shutil.copy2(src, target)
+            targets[src] = target
             rows.append({"file": src.name, "result": "copied"})
         except Exception as exc:
             rows.append({"file": src.name, "result": f"failed: {exc}"})
-    return rows
+    return rows, targets
 
 
 def only_missing_files(errors: list[str]) -> bool:
@@ -265,16 +293,16 @@ def only_missing_files(errors: list[str]) -> bool:
     return all("could not be found" in e for e in errors)
 
 
-def recycle_originals(files: list[Path], auto_add: Path) -> list[dict]:
-    """Move originals to the Recycle Bin, but only those with a copy in the library."""
+def recycle_originals(files: list[Path], auto_add: Path, imported: set[Path]) -> list[dict]:
+    """Move originals to the Recycle Bin, but only those Apple Music imported."""
     from send2trash import send2trash
 
     media = auto_add.parent.resolve()
-    safe = in_library(files, auto_add)
+    safe = imported & set(matching(files, media_files(auto_add)))
     rows = []
     for src in files:
         if media in src.resolve().parents:
-            result = "kept (part of the Apple Music library)"
+            result = "kept (inside the Apple Music media folder)"
         elif src not in safe:
             result = "kept (not found in the Apple Music library)"
         else:
@@ -352,6 +380,12 @@ if not folder.is_dir():
     st.error(f"Folder not found: {folder}")
     st.stop()
 
+if detected and detected.parent in (folder, *folder.parents):
+    st.info(
+        "This folder belongs to Apple Music. Songs placed here by hand are not in your library "
+        "until they are imported. Keep new songs in another folder, such as Downloads."
+    )
+
 scan = scan_folder(folder, recursive)
 if scan.unsupported:
     st.info(
@@ -427,15 +461,26 @@ with log:
                 "Enter its path in the sidebar (open Apple Music, Settings, Files, to see the media folder)."
             )
             st.stop()
-        rows = copy_files(chosen, dest)
+        before = media_files(dest)
+        rows, targets = copy_files(chosen, dest)
         st.dataframe(rows, hide_index=True, use_container_width=True)
         n_ok = sum(r["result"] == "copied" for r in rows)
         n_fail = sum(r["result"].startswith("failed") for r in rows)
         st.write("Waiting for Apple Music to import the songs...")
-        imported = wait_for_import(chosen, dest)
+        imported = wait_for_import(chosen, dest, targets, before, timeout=20 + 2 * len(targets))
+        if len(imported) < len(chosen):
+            st.write("Apple Music did not pick up every song. Restarting it so it checks again...")
+            restarted = run_device_sync(lambda text: None, "--restart-music")
+            if restarted["ok"]:
+                imported = wait_for_import(chosen, dest, targets, before, timeout=min(45 + 5 * len(targets), 300))
+            else:
+                st.warning(restarted["message"])
         n_wait = len(chosen) - len(imported)
         if n_wait:
-            st.warning(f"{n_wait} file(s) are not in the Apple Music library yet, so they may not sync this time.")
+            st.warning(
+                "Apple Music has not imported these, so they will not reach the iPhone this time: "
+                + ", ".join(p.name for p in chosen if p not in imported)
+            )
         s4.update(
             label=f"4. Copied {n_ok}, failed {n_fail}, in library {len(imported)} of {len(chosen)}",
             state="error" if n_fail or n_wait else "complete",
@@ -445,10 +490,17 @@ with log:
     synced = None
     if auto_sync:
         with st.status("5. Syncing to iPhone", expanded=True) as s5:
-            synced = sync_iphone(lambda text: s5.update(label=f"5. {text}"))
+            synced = run_device_sync(lambda text: s5.update(label=f"5. {text}"))
             st.write(synced["message"])
             for err in synced["errors"]:
                 st.warning(f"Apple Devices reported: {err}")
+            gone = library.missing_files(dest) if synced["errors"] else []
+            if gone:
+                st.write(
+                    f"{len(gone)} song(s) in your Apple Music library point to files that no longer exist. "
+                    "Put the files back, or delete these songs in Apple Music, to stop this error:"
+                )
+                st.dataframe([{"song": p.stem, "missing from": str(p.parent)} for p in gone], hide_index=True)
             s5.update(
                 label="5. Sync finished" if synced["ok"] else "5. Sync did not finish",
                 state="complete" if synced["ok"] else "error",
@@ -458,7 +510,7 @@ with log:
     if delete_after:
         with st.status("6. Deleting originals", expanded=True) as s6:
             if synced["ok"] and only_missing_files(synced["errors"]):
-                rows = recycle_originals(chosen, dest)
+                rows = recycle_originals(chosen, dest, imported)
                 st.dataframe(rows, hide_index=True, use_container_width=True)
                 n_del = sum(r["result"] == "moved to Recycle Bin" for r in rows)
                 s6.update(label=f"6. Moved {n_del} of {len(rows)} originals to the Recycle Bin", state="complete")
@@ -468,6 +520,8 @@ with log:
 
     if synced is None:
         st.success("Songs added. Sync your iPhone in Apple Devices when you are ready.")
+    elif synced["ok"] and n_wait:
+        st.warning(f"Synced, but {n_wait} of {len(chosen)} songs were not imported. See step 4.")
     elif synced["ok"]:
         st.success("Done. Check the Music app on your iPhone.")
     else:

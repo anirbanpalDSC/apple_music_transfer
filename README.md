@@ -51,14 +51,14 @@ It creates `iPhone Music Transfer.lnk` in the project folder. Run it again if yo
 2. Opens Apple Devices and Apple Music if they aren't running.
 3. Checks that an iPhone is connected, and stops if it isn't.
 4. Copies the selected files into Apple Music's "Automatically Add to Apple Music" folder, which Apple Music imports from while it is open. Your original files stay where they are.
-5. Waits for the import, then syncs through Apple Devices and waits for the sync to finish. It works when Apple Devices is minimised or closed.
+5. Waits for Apple Music to import the songs. If it doesn't pick them up, the app closes both Apple apps and reopens Apple Music, which makes it check again. It won't do this while music is playing or a sync is running. Then it syncs through Apple Devices and waits for the sync to finish. It works when Apple Devices is minimised or closed.
 6. If you ask it to, moves the original files to the Recycle Bin.
 
 ## Deleting files after a transfer
 
 Tick **Delete files from this computer after a successful transfer** in the sidebar. It is off by default and needs automatic sync. An original is removed only when:
 
-- an identical copy is in your Apple Music library, and
+- Apple Music has imported it into your library, and
 - the sync finished without errors that could affect it.
 
 Files go to the Recycle Bin, so you can restore them. The copy in the Apple Music library stays, because removing it would also remove the song from the iPhone at the next sync.
@@ -71,7 +71,8 @@ Files go to the Recycle Bin, so you can restore them. The copy in the Apple Musi
 
 ## Troubleshooting
 
-- **"Some items were not copied because they could not be found":** the Apple Music library lists a song whose file is gone. The app closes this message and shows it to you. Delete or re-add that song in Apple Music to stop it.
+- **Songs placed directly in Apple Music's `Media\Music` folder don't show up:** Apple Music only lists songs it imported itself. Keep new songs somewhere else, such as Downloads, and transfer them from there.
+- **"Some items were not copied because they could not be found":** the Apple Music library lists a song whose file is gone. The message names only one song, but the app lists all of them. Put the files back, or delete those songs in Apple Music, to stop it.
 - **The sync step can't find its button:** the app reads the English button names in Apple Devices, so other display languages aren't supported.
 - **Auto-add folder not found:** enter its path in the sidebar. It is usually `Music\Apple Music\Media\Automatically Add to Apple Music` in your user folder.
 - **Songs appear under Unknown Artist:** the files have no artist tags. Edit the song info in Apple Music.

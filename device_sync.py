@@ -2,6 +2,7 @@
 Sync the connected iPhone through the Apple Devices window.
 
 Run on its own with:  python device_sync.py
+Restart Apple Music:   python device_sync.py --restart-music
 
 The app runs this as a child process, because Windows UI Automation is not
 reliable across Streamlit's short-lived script threads. It prints one JSON
@@ -21,6 +22,10 @@ import time
 
 APP_ID = r"shell:AppsFolder\AppleInc.AppleDevices_nzyj5cx40ttqa!App"
 PROCESS = "appledevices.exe"
+MUSIC_APP_ID = r"shell:AppsFolder\AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"
+MUSIC_PROCESS = "applemusic.exe"
+# Owns the library and watches the import folder. Exits once both apps are closed.
+AGENT_PROCESS = "amplibraryagent.exe"
 # Sidebar entries for devices use the device's UDID as their automation ID.
 UDID = re.compile(r"^([0-9A-F]{8}-[0-9A-F]{16}|[0-9A-F]{40})$", re.I)
 SW_RESTORE = 9
@@ -51,14 +56,19 @@ def emit(**data) -> None:
         print(json.dumps(data), flush=True)
 
 
-def find_window() -> int | None:
-    """Handle of the Apple Devices window, including when it is minimised."""
+def pids_of(process: str) -> set[int]:
     import psutil
+
+    return {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == process}
+
+
+def find_window(title: str = "Apple Devices", process: str = PROCESS) -> int | None:
+    """Handle of an Apple app's window, including when it is minimised."""
     from pywinauto import Desktop
 
-    pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == PROCESS}
+    pids = pids_of(process)
     # The UIA backend treats minimised windows as invisible; win32 does not.
-    for win in Desktop(backend="win32").windows(title="Apple Devices", visible_only=True):
+    for win in Desktop(backend="win32").windows(title=title, visible_only=True):
         if win.process_id() in pids:
             return win.handle
     return None
@@ -216,18 +226,51 @@ def sync() -> list[str]:
     raise SyncError("The sync was cancelled before it finished.")
 
 
+def restart_music() -> list[str]:
+    """Close both Apple apps and reopen Apple Music, so it checks its import folder again.
+
+    The library agent can stop noticing new files. It only exits when both apps
+    are closed. Nothing is force-quit, and playback or a sync is never interrupted.
+    """
+    from pywinauto import Desktop
+
+    music = find_window("Apple Music", MUSIC_PROCESS)
+    devices = find_window()
+    if music:
+        win = Desktop(backend="uia").window(handle=music, visible_only=False).wrapper_object()
+        for btn in win.descendants(control_type="Button"):
+            if btn.element_info.automation_id == "TransportControl_PlayPauseStop" and btn.element_info.name != "Play":
+                raise SyncError("Apple Music is playing. Stop the music, then transfer again.")
+    if devices:
+        win = Desktop(backend="uia").window(handle=devices, visible_only=False).wrapper_object()
+        if "Stop Sync" in primary_buttons(win):
+            raise SyncError("A sync is running. Wait for it to finish, then transfer again.")
+    for handle in (music, devices):
+        if handle:
+            ctypes.windll.user32.PostMessageW(handle, WM_CLOSE, 0, 0)
+    deadline = time.time() + 60
+    while pids_of(AGENT_PROCESS) or pids_of(MUSIC_PROCESS):
+        if time.time() > deadline:
+            subprocess.Popen(["explorer.exe", MUSIC_APP_ID])
+            raise SyncError("Apple Music did not close fully. Restart the PC, then transfer again.")
+        time.sleep(1)
+    subprocess.Popen(["explorer.exe", MUSIC_APP_ID])
+    return []
+
+
 def main() -> None:
+    restart = "--restart-music" in sys.argv[1:]
     try:
-        errors = sync()
+        errors = restart_music() if restart else sync()
     except SyncError as exc:
         emit(ok=False, message=str(exc), errors=[])
     except ImportError as exc:
         emit(ok=False, message=f"Missing package: {exc.name}. Run: pip install -r requirements.txt", errors=[])
     except Exception as exc:
         print(repr(exc), file=sys.stderr)  # kept in launcher.log
-        emit(ok=False, message="Lost contact with the Apple Devices window. Keep it open and try again.", errors=[])
+        emit(ok=False, message="Lost contact with the Apple apps. Keep them open and try again.", errors=[])
     else:
-        emit(ok=True, message="Sync finished.", errors=errors)
+        emit(ok=True, message="Apple Music restarted." if restart else "Sync finished.", errors=errors)
 
 
 if __name__ == "__main__":
