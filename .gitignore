@@ -1,0 +1,9 @@
+# Machine-specific
+launcher.log
+*.lnk
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

@@ -1,0 +1,4 @@
+streamlit
+pyarrow<20
+psutil
+pywinauto
