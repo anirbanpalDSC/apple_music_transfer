@@ -9,11 +9,14 @@ Pipeline, re-checked on every run:
   3. An iPhone is connected; if not, the agent stops and asks you to plug it in.
   4. Files are copied into Apple Music's "Automatically Add to Apple Music" folder,
      which imports them while the app is open.
-  5. Optionally clicks Sync for the iPhone in the Apple Devices app.
+  5. Optionally syncs the iPhone through the Apple Devices app and waits for it.
+  6. Optionally moves the original files to the Recycle Bin once they are safely in
+     the Apple Music library and the sync has finished.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -152,28 +155,29 @@ def find_auto_add_folder() -> Path | None:
     return None
 
 
-def try_click_sync() -> tuple[bool, str]:
-    """Best-effort click of Sync/Apply in the Apple Devices window (needs pywinauto)."""
+def sync_iphone(on_progress) -> dict:
+    """Sync through Apple Devices and wait for it. Returns ok, message and errors."""
     if not IS_WINDOWS:
-        return False, "Sync automation only runs on Windows."
-    try:
-        from pywinauto import Desktop
-    except ImportError:
-        return False, "pywinauto is not installed (pip install pywinauto)."
-    try:
-        win = Desktop(backend="uia").window(title_re=".*Apple Devices.*")
-        win.set_focus()
-        for label in ("Sync", "Apply"):
-            btn = win.child_window(title=label, control_type="Button")
-            if btn.exists(timeout=3) and btn.is_enabled():
-                btn.click_input()
-                return True, f"Clicked '{label}' in Apple Devices."
-        return False, (
-            "Apple Devices is open, but no enabled Sync or Apply button was found. "
-            "Open the iPhone, then Music, and press Sync yourself."
-        )
-    except Exception as exc:
-        return False, f"Sync automation failed: {exc}"
+        return {"ok": False, "message": "Sync only runs on Windows.", "errors": []}
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).with_name("device_sync.py"))],
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    result = {"ok": False, "message": "The sync step stopped unexpectedly.", "errors": []}
+    for line in proc.stdout:
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if "progress" in data:
+            on_progress(data["progress"])
+        elif "ok" in data:
+            result = data
+    proc.wait()
+    return result
 
 
 # ----------------------------------------------------------------------------
@@ -199,13 +203,50 @@ def scan_folder(folder: Path, recursive: bool) -> ScanResult:
     return ScanResult(supported, unsupported)
 
 
+def file_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def in_library(files: list[Path], auto_add: Path) -> set[Path]:
+    """Return the files that have a byte-identical copy in the Apple Music library."""
+    by_size: dict[int, list[Path]] = {}
+    for p in auto_add.parent.rglob("*"):
+        if auto_add not in p.parents and p.suffix.lower() in SUPPORTED and p.is_file():
+            by_size.setdefault(p.stat().st_size, []).append(p)
+    found = set()
+    for src in files:
+        try:
+            same_size = by_size.get(src.stat().st_size, [])
+            if same_size:
+                digest = file_hash(src)
+                if any(file_hash(p) == digest for p in same_size):
+                    found.add(src)
+        except OSError:
+            continue  # unreadable or moved mid-check: treat as not imported
+    return found
+
+
+def wait_for_import(files: list[Path], auto_add: Path) -> set[Path]:
+    """Wait for Apple Music to import the files. Returns the ones it imported."""
+    deadline = time.time() + min(30 + 5 * len(files), 300)
+    while True:
+        done = in_library(files, auto_add)
+        if len(done) == len(files) or time.time() > deadline:
+            return done
+        time.sleep(2)
+
+
 def copy_files(files: list[Path], dest: Path) -> list[dict]:
     rows = []
+    present = in_library(files, dest)
     for src in files:
         target = dest / src.name
         try:
+            if src in present:
+                rows.append({"file": src.name, "result": "already in library"})
+                continue
             if target.exists() and target.stat().st_size == src.stat().st_size:
-                rows.append({"file": src.name, "result": "skipped (already there)"})
+                rows.append({"file": src.name, "result": "skipped (already waiting to import)"})
                 continue
             if target.exists():
                 target = dest / f"{src.stem}_{int(time.time())}{src.suffix}"
@@ -213,6 +254,36 @@ def copy_files(files: list[Path], dest: Path) -> list[dict]:
             rows.append({"file": src.name, "result": "copied"})
         except Exception as exc:
             rows.append({"file": src.name, "result": f"failed: {exc}"})
+    return rows
+
+
+def only_missing_files(errors: list[str]) -> bool:
+    """True if every sync error is about library songs whose file is gone.
+
+    Those cannot be the files just sent, which were found in the library.
+    """
+    return all("could not be found" in e for e in errors)
+
+
+def recycle_originals(files: list[Path], auto_add: Path) -> list[dict]:
+    """Move originals to the Recycle Bin, but only those with a copy in the library."""
+    from send2trash import send2trash
+
+    media = auto_add.parent.resolve()
+    safe = in_library(files, auto_add)
+    rows = []
+    for src in files:
+        if media in src.resolve().parents:
+            result = "kept (part of the Apple Music library)"
+        elif src not in safe:
+            result = "kept (not found in the Apple Music library)"
+        else:
+            try:
+                send2trash(str(src))
+                result = "moved to Recycle Bin"
+            except Exception as exc:
+                result = f"kept (could not delete: {exc})"
+        rows.append({"file": src.name, "result": result})
     return rows
 
 
@@ -251,7 +322,14 @@ if psutil is None:
 with st.sidebar:
     st.header("Settings")
     recursive = st.checkbox("Include subfolders", value=False)
-    auto_sync = st.checkbox("Try to click Sync in Apple Devices afterwards", value=True)
+    auto_sync = st.checkbox("Sync the iPhone automatically afterwards", value=True)
+    delete_after = st.checkbox(
+        "Delete files from this computer after a successful transfer",
+        value=False,
+        disabled=not auto_sync,
+        help="Moves the originals to the Recycle Bin once each song is in the Apple Music library "
+        "and the sync has finished. Needs automatic sync. The library keeps its own copy.",
+    ) and auto_sync
     detected = find_auto_add_folder()
     auto_add_str = st.text_input(
         "Apple Music auto-add folder",
@@ -353,15 +431,45 @@ with log:
         st.dataframe(rows, hide_index=True, use_container_width=True)
         n_ok = sum(r["result"] == "copied" for r in rows)
         n_fail = sum(r["result"].startswith("failed") for r in rows)
-        s4.update(label=f"4. Copied {n_ok}, failed {n_fail}", state="error" if n_fail else "complete")
-        time.sleep(5)  # give Apple Music a moment to import
+        st.write("Waiting for Apple Music to import the songs...")
+        imported = wait_for_import(chosen, dest)
+        n_wait = len(chosen) - len(imported)
+        if n_wait:
+            st.warning(f"{n_wait} file(s) are not in the Apple Music library yet, so they may not sync this time.")
+        s4.update(
+            label=f"4. Copied {n_ok}, failed {n_fail}, in library {len(imported)} of {len(chosen)}",
+            state="error" if n_fail or n_wait else "complete",
+        )
 
     # Step 5: sync
+    synced = None
     if auto_sync:
         with st.status("5. Syncing to iPhone", expanded=True) as s5:
-            ok, msg = try_click_sync()
-            st.write(msg)
-            s5.update(label="5. Sync started" if ok else "5. Sync needs a manual click", state="complete" if ok else "error")
+            synced = sync_iphone(lambda text: s5.update(label=f"5. {text}"))
+            st.write(synced["message"])
+            for err in synced["errors"]:
+                st.warning(f"Apple Devices reported: {err}")
+            s5.update(
+                label="5. Sync finished" if synced["ok"] else "5. Sync did not finish",
+                state="complete" if synced["ok"] else "error",
+            )
 
-    st.success("Done. Check the Music app on the iPhone once Apple Devices finishes syncing.")
+    # Step 6: delete originals
+    if delete_after:
+        with st.status("6. Deleting originals", expanded=True) as s6:
+            if synced["ok"] and only_missing_files(synced["errors"]):
+                rows = recycle_originals(chosen, dest)
+                st.dataframe(rows, hide_index=True, use_container_width=True)
+                n_del = sum(r["result"] == "moved to Recycle Bin" for r in rows)
+                s6.update(label=f"6. Moved {n_del} of {len(rows)} originals to the Recycle Bin", state="complete")
+            else:
+                st.write("The sync did not finish cleanly, so no files were deleted.")
+                s6.update(label="6. Originals kept", state="error")
+
+    if synced is None:
+        st.success("Songs added. Sync your iPhone in Apple Devices when you are ready.")
+    elif synced["ok"]:
+        st.success("Done. Check the Music app on your iPhone.")
+    else:
+        st.error("The songs are in Apple Music, but the iPhone was not synced. See step 5.")
     ss.running = False

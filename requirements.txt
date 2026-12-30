@@ -2,3 +2,4 @@ streamlit
 pyarrow<20
 psutil
 pywinauto
+send2trash
